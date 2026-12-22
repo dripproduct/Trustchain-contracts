@@ -2375,3 +2375,288 @@ fn test_set_identity_optional_requires_admin() {
     }
     assert!(!client.get_identity_optional());
 }
+
+// ── Issue #271 tests — swap-remove DriverRosterIndex compaction ──────────────
+
+#[test]
+fn test_swap_remove_updates_moved_driver_roster_index() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+
+    let driver_a = Address::generate(&env);
+    let driver_b = Address::generate(&env);
+    let driver_c = Address::generate(&env);
+    let driver_d = Address::generate(&env);
+
+    for d in [&driver_a, &driver_b, &driver_c] {
+        client.add_driver_to_fleet(&owner, &fleet_id, d, &no_co_signers(&env));
+        client.accept_fleet_invite(&fleet_id, d);
+    }
+
+    // Removing driver A (index 0) swaps tail driver C (index 2) into slot 0.
+    client.remove_driver_from_fleet(&fleet_id, &owner, &driver_a, &no_co_signers(&env));
+
+    let moved_index: Option<u32> = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get(&DataKey::DriverRosterIndex(fleet_id, driver_c.clone()))
+    });
+    assert_eq!(moved_index, Some(0));
+    assert_eq!(
+        client.get_fleet_roster(&fleet_id, &0u32, &10u32),
+        soroban_sdk::vec![&env, driver_c.clone(), driver_b.clone()]
+    );
+
+    // Adding D (slot 2) and then removing C (now at slot 0) must compact cleanly.
+    client.add_driver_to_fleet(&owner, &fleet_id, &driver_d, &no_co_signers(&env));
+    client.accept_fleet_invite(&fleet_id, &driver_d);
+    client.remove_driver_from_fleet(&fleet_id, &owner, &driver_c, &no_co_signers(&env));
+
+    assert_eq!(
+        client.get_fleet_roster(&fleet_id, &0u32, &10u32),
+        soroban_sdk::vec![&env, driver_d, driver_b]
+    );
+}
+
+#[test]
+fn test_sequential_non_lifo_removals_empty_roster_cleanly() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+
+    let driver_a = Address::generate(&env);
+    let driver_b = Address::generate(&env);
+    let driver_c = Address::generate(&env);
+    let driver_d = Address::generate(&env);
+
+    for d in [&driver_a, &driver_b, &driver_c, &driver_d] {
+        client.add_driver_to_fleet(&owner, &fleet_id, d, &no_co_signers(&env));
+        client.accept_fleet_invite(&fleet_id, d);
+    }
+
+    // Remove in arbitrary non-LIFO order.
+    client.remove_driver_from_fleet(&fleet_id, &owner, &driver_b, &no_co_signers(&env));
+    client.remove_driver_from_fleet(&fleet_id, &owner, &driver_a, &no_co_signers(&env));
+    client.remove_driver_from_fleet(&fleet_id, &owner, &driver_d, &no_co_signers(&env));
+    client.remove_driver_from_fleet(&fleet_id, &owner, &driver_c, &no_co_signers(&env));
+
+    assert_eq!(client.get_fleet(&fleet_id).total_active_drivers, 0);
+    assert!(client.get_fleet_roster(&fleet_id, &0u32, &10u32).is_empty());
+}
+
+// ── Issue #272 tests — reject repeated removals & strip signer on eviction ───
+
+#[test]
+fn test_remove_already_removed_driver_is_rejected_without_event() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+
+    let driver = Address::generate(&env);
+    client.add_driver_to_fleet(&owner, &fleet_id, &driver, &no_co_signers(&env));
+    client.accept_fleet_invite(&fleet_id, &driver);
+    client.remove_driver_from_fleet(&fleet_id, &owner, &driver, &no_co_signers(&env));
+
+    let events_before = env.events().all().events().len();
+    let result =
+        client.try_remove_driver_from_fleet(&fleet_id, &owner, &driver, &no_co_signers(&env));
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FleetError::InviteNotFound.into()),
+        other => panic!("Expected FleetError::InviteNotFound, got {:?}", other),
+    }
+    assert_eq!(env.events().all().events().len(), events_before);
+}
+
+#[test]
+fn test_owner_evicting_driver_signer_removes_them_from_signers() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    let driver = Address::generate(&env);
+
+    let signers = soroban_sdk::vec![&env, owner.clone(), driver.clone()];
+    client.configure_signers(&owner, &fleet_id, &signers, &1u32, &no_co_signers(&env));
+
+    client.add_driver_to_fleet(&owner, &fleet_id, &driver, &no_co_signers(&env));
+    client.accept_fleet_invite(&fleet_id, &driver);
+
+    client.remove_driver_from_fleet(&fleet_id, &owner, &driver, &no_co_signers(&env));
+
+    let (remaining_signers, threshold) = client.get_fleet_signers(&fleet_id);
+    assert_eq!(remaining_signers, soroban_sdk::vec![&env, owner]);
+    assert_eq!(threshold, 1);
+    assert_eq!(client.get_fleet(&fleet_id).total_active_drivers, 0);
+    assert_eq!(
+        client.get_driver_fleet_status(&fleet_id, &driver),
+        Some(DriverFleetStatus::Removed)
+    );
+}
+
+#[test]
+fn test_owner_evicting_driver_signer_rejected_if_below_threshold() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    let driver = Address::generate(&env);
+
+    let signers = soroban_sdk::vec![&env, owner.clone(), driver.clone()];
+    client.configure_signers(&owner, &fleet_id, &signers, &2u32, &no_co_signers(&env));
+
+    client.add_driver_to_fleet(&owner, &fleet_id, &driver, &no_co_signers(&env));
+    client.accept_fleet_invite(&fleet_id, &driver);
+
+    let co_signers = soroban_sdk::vec![&env, driver.clone()];
+    let result = client.try_remove_driver_from_fleet(&fleet_id, &owner, &driver, &co_signers);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FleetError::InvalidConfiguration.into()),
+        other => panic!("Expected FleetError::InvalidConfiguration, got {:?}", other),
+    }
+
+    assert_eq!(
+        client.get_driver_fleet_status(&fleet_id, &driver),
+        Some(DriverFleetStatus::Active)
+    );
+    assert_eq!(client.get_fleet_signers(&fleet_id).0, signers);
+}
+
+// ── Issue #276 tests — checked FleetCounter & self/escrow address rejection ──
+
+#[test]
+fn test_get_fleet_count_tracks_registrations() {
+    let (env, client, _admin) = setup_test();
+    assert_eq!(client.get_fleet_count(), 0);
+
+    register_fleet(&env, &client);
+    assert_eq!(client.get_fleet_count(), 1);
+
+    register_fleet(&env, &client);
+    assert_eq!(client.get_fleet_count(), 2);
+}
+
+#[test]
+fn test_register_fleet_counter_overflow_returns_limit_exceeded() {
+    let (env, client, _admin) = setup_test();
+    env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .set(&DataKey::FleetCounter, &u64::MAX);
+    });
+
+    let owner = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let result = client.try_register_fleet(&owner, &treasury);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, TrustchainError::LimitExceeded.into()),
+        other => panic!("Expected TrustchainError::LimitExceeded, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_fleet_setters_reject_self_and_escrow_addresses() {
+    let (env, client, admin) = setup_test();
+    let escrow_addr = Address::generate(&env);
+    client.set_escrow_contract(&admin, &escrow_addr);
+    advance_peer_contract_change_timelock(&env);
+    client.confirm_escrow_contract(&admin);
+
+    let owner = Address::generate(&env);
+    let treasury = Address::generate(&env);
+
+    for bad_addr in [client.address.clone(), escrow_addr.clone()] {
+        match client.try_register_fleet(&bad_addr, &treasury) {
+            Err(Ok(err)) => assert_eq!(err, FleetError::InvalidConfiguration.into()),
+            other => panic!("Expected FleetError::InvalidConfiguration, got {:?}", other),
+        }
+        match client.try_register_fleet(&owner, &bad_addr) {
+            Err(Ok(err)) => assert_eq!(err, FleetError::InvalidConfiguration.into()),
+            other => panic!("Expected FleetError::InvalidConfiguration, got {:?}", other),
+        }
+    }
+
+    let fleet_id = client.register_fleet(&owner, &treasury);
+
+    for bad_addr in [client.address.clone(), escrow_addr.clone()] {
+        match client.try_update_fleet_treasury(&owner, &fleet_id, &bad_addr, &no_co_signers(&env)) {
+            Err(Ok(err)) => assert_eq!(err, FleetError::InvalidConfiguration.into()),
+            other => panic!("Expected FleetError::InvalidConfiguration, got {:?}", other),
+        }
+        match client.try_admin_force_update_treasury(&admin, &fleet_id, &bad_addr) {
+            Err(Ok(err)) => assert_eq!(err, FleetError::InvalidConfiguration.into()),
+            other => panic!("Expected FleetError::InvalidConfiguration, got {:?}", other),
+        }
+    }
+
+    // Also verify confirm_fleet_treasury_update rejects self/escrow if a pending
+    // entry holds one (e.g. proposed before escrow_contract was configured).
+    env.as_contract(&client.address, || {
+        env.storage().persistent().set(
+            &DataKey::PendingTreasury(fleet_id),
+            &PendingTreasuryChange {
+                treasury: client.address.clone(),
+                activates_at: env.ledger().timestamp(),
+            },
+        );
+    });
+    match client.try_confirm_fleet_treasury_update(&fleet_id) {
+        Err(Ok(err)) => assert_eq!(err, FleetError::InvalidConfiguration.into()),
+        other => panic!("Expected FleetError::InvalidConfiguration, got {:?}", other),
+    }
+}
+
+// ── Issue #273 tests — inactive freeze & invite_cancelled event ─────────────
+
+#[test]
+fn test_configure_signers_and_cancel_invite_rejected_on_inactive_fleet() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    let driver = Address::generate(&env);
+    client.add_driver_to_fleet(&owner, &fleet_id, &driver, &no_co_signers(&env));
+
+    client.deactivate_fleet(&owner, &fleet_id);
+
+    let signers = soroban_sdk::vec![&env, owner.clone(), driver.clone()];
+    match client.try_configure_signers(&owner, &fleet_id, &signers, &1u32, &no_co_signers(&env)) {
+        Err(Ok(err)) => assert_eq!(err, FleetError::FleetInactive.into()),
+        other => panic!("Expected FleetError::FleetInactive, got {:?}", other),
+    }
+
+    match client.try_cancel_invite(&owner, &fleet_id, &driver, &no_co_signers(&env)) {
+        Err(Ok(err)) => assert_eq!(err, FleetError::FleetInactive.into()),
+        other => panic!("Expected FleetError::FleetInactive, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_configure_signers_rejects_self_and_treasury_addresses() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, treasury) = register_fleet(&env, &client);
+
+    for bad_signer in [client.address.clone(), treasury] {
+        let signers = soroban_sdk::vec![&env, owner.clone(), bad_signer];
+        match client.try_configure_signers(&owner, &fleet_id, &signers, &1u32, &no_co_signers(&env))
+        {
+            Err(Ok(err)) => assert_eq!(err, FleetError::InvalidConfiguration.into()),
+            other => panic!("Expected FleetError::InvalidConfiguration, got {:?}", other),
+        }
+    }
+}
+
+#[test]
+fn test_cancel_invite_emits_invite_cancelled_event() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    let driver = Address::generate(&env);
+
+    client.add_driver_to_fleet(&owner, &fleet_id, &driver, &no_co_signers(&env));
+    client.cancel_invite(&owner, &fleet_id, &driver, &no_co_signers(&env));
+
+    let last_event = last_event(&env);
+    let topic0: Symbol = Symbol::try_from_val(&env, &last_event.1.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "invite_cancelled"));
+
+    let payload = shared_types::InviteCancelledEvent::try_from_val(&env, &last_event.2).unwrap();
+    assert_eq!(
+        payload,
+        shared_types::InviteCancelledEvent {
+            fleet_id,
+            owner,
+            driver,
+        }
+    );
+}

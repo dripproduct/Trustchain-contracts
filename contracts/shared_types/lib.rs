@@ -41,9 +41,6 @@ pub enum TrustchainError {
     NoPendingContractChange = 14,
     /// A peer-contract address change is still within its review period.
     ContractChangeTimelockNotElapsed = 15,
-    /// A supplied address is invalid (self-referential, duplicate, or
-    /// conflicts with an existing role address).
-    InvalidAddress = 16,
     /// No pending admin handover is queued for acceptance or cancellation.
     NoPendingAdmin = 17,
 }
@@ -99,6 +96,7 @@ pub mod events {
     pub const FLEET_TREASURY_CHANGE_PROPOSED: &str = "fleet_treasury_change_proposed";
     pub const DRIVER_INVITED: &str = "driver_invited";
     pub const INVITE_ACCEPTED: &str = "invite_accepted";
+    pub const INVITE_CANCELLED: &str = "invite_cancelled";
     pub const DRIVER_REMOVED: &str = "driver_removed";
     pub const PAYOUT_ROUTING_FALLBACK: &str = "payout_routing_fallback";
     pub const FLEET_DEACTIVATED: &str = "fleet_deactivated";
@@ -211,6 +209,10 @@ pub mod events {
 
     pub fn invite_accepted(env: &Env) -> Symbol {
         Symbol::new(env, INVITE_ACCEPTED)
+    }
+
+    pub fn invite_cancelled(env: &Env) -> Symbol {
+        Symbol::new(env, INVITE_CANCELLED)
     }
 
     pub fn driver_removed(env: &Env) -> Symbol {
@@ -569,6 +571,17 @@ pub struct InviteAcceptedEvent {
     /// Fleet the driver accepted membership in.
     pub fleet_id: u64,
     /// Driver address that accepted the invite.
+    pub driver: Address,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InviteCancelledEvent {
+    /// Fleet the invitation belonged to.
+    pub fleet_id: u64,
+    /// Authorized signer who cancelled the invitation.
+    pub owner: Address,
+    /// Driver address whose pending invite was cancelled.
     pub driver: Address,
 }
 
@@ -1651,6 +1664,7 @@ mod test {
             FLEET_TREASURY_CHANGE_PROPOSED => fleet_treasury_change_proposed,
             DRIVER_INVITED => driver_invited,
             INVITE_ACCEPTED => invite_accepted,
+            INVITE_CANCELLED => invite_cancelled,
             DRIVER_REMOVED => driver_removed,
             PAYOUT_ROUTING_FALLBACK => payout_routing_fallback,
             FLEET_DEACTIVATED => fleet_deactivated,
