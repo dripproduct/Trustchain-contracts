@@ -4,7 +4,7 @@ use shared_types::{
     events, is_admin, ttl, DriverInvitedEvent, DriverProfile, DriverRemovedEvent, DriverStatus,
     FleetDeactivatedEvent, FleetOwnerReassignedEvent, FleetReactivatedEvent, FleetRegisteredEvent,
     FleetTreasuryChangeProposedEvent, FleetTreasuryForceUpdatedEvent, FleetTreasuryUpdatedEvent,
-    PendingAdminHandover, TrustchainError, InviteAcceptedEvent, StorageKey,
+    InviteAcceptedEvent, InviteCancelledEvent, PendingAdminHandover, StorageKey, TrustchainError,
 };
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, Address, Env, IntoVal,
@@ -138,6 +138,16 @@ fn clear_invite_expiry(env: &Env, fleet_id: u64, driver: &Address) {
     env.storage()
         .persistent()
         .remove(&DataKey::InviteExpiry(fleet_id, driver.clone()));
+}
+
+fn is_self_or_escrow_address(env: &Env, addr: &Address) -> bool {
+    if *addr == env.current_contract_address() {
+        return true;
+    }
+    env.storage()
+        .instance()
+        .get::<_, Address>(&DataKey::EscrowContract)
+        .is_some_and(|escrow| *addr == escrow)
 }
 
 fn require_escrow_not_paused(env: &Env) {
@@ -604,7 +614,10 @@ impl FleetManagementContract {
         renew_contract_state(&env);
         owner.require_auth();
         require_escrow_not_paused(&env);
-        if owner == treasury {
+        if owner == treasury
+            || is_self_or_escrow_address(&env, &owner)
+            || is_self_or_escrow_address(&env, &treasury)
+        {
             panic_with_error!(&env, FleetError::InvalidConfiguration);
         }
 
@@ -616,7 +629,9 @@ impl FleetManagementContract {
             .get(&counter_key)
             .unwrap_or_else(|| panic_with_error!(&env, TrustchainError::NotInitialized));
 
-        let fleet_id: u64 = current + 1;
+        let fleet_id: u64 = current
+            .checked_add(1)
+            .unwrap_or_else(|| panic_with_error!(&env, TrustchainError::LimitExceeded));
         env.storage().persistent().set(&counter_key, &fleet_id);
         env.storage().persistent().extend_ttl(
             &counter_key,
@@ -677,6 +692,14 @@ impl FleetManagementContract {
         );
 
         fleet_id
+    }
+
+    /// Return the total number of fleets registered so far.
+    pub fn get_fleet_count(env: Env) -> u64 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::FleetCounter)
+            .unwrap_or(0)
     }
 
     /// Return the stored profile for a fleet.  Panics with `FleetNotFound` when
@@ -995,7 +1018,10 @@ impl FleetManagementContract {
             .get(&fleet_key)
             .unwrap_or_else(|| panic_with_error!(&env, FleetError::FleetNotFound));
 
-        if new_treasury == profile.owner || new_treasury == profile.treasury {
+        if new_treasury == profile.owner
+            || new_treasury == profile.treasury
+            || is_self_or_escrow_address(&env, &new_treasury)
+        {
             panic_with_error!(&env, FleetError::InvalidConfiguration);
         }
 
@@ -1057,7 +1083,10 @@ impl FleetManagementContract {
             .get(&DataKey::Fleet(fleet_id))
             .unwrap_or_else(|| panic_with_error!(&env, FleetError::FleetNotFound));
 
-        if treasury == profile.owner || treasury == profile.treasury {
+        if treasury == profile.owner
+            || treasury == profile.treasury
+            || is_self_or_escrow_address(&env, &treasury)
+        {
             panic_with_error!(&env, FleetError::InvalidConfiguration);
         }
 
@@ -1124,7 +1153,10 @@ impl FleetManagementContract {
             .get(&DataKey::Fleet(fleet_id))
             .unwrap_or_else(|| panic_with_error!(&env, FleetError::FleetNotFound));
 
-        if pending.treasury == profile.owner || pending.treasury == profile.treasury {
+        if pending.treasury == profile.owner
+            || pending.treasury == profile.treasury
+            || is_self_or_escrow_address(&env, &pending.treasury)
+        {
             panic_with_error!(&env, FleetError::InvalidConfiguration);
         }
 
@@ -1268,6 +1300,7 @@ impl FleetManagementContract {
     /// `co_signers` supplies any additional signer authorizations needed to
     /// satisfy the fleet's `signature_threshold` beyond `owner` alone — pass
     /// an empty vec for a threshold-1 fleet (the common case).
+    #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
     pub fn cancel_invite(
         env: Env,
         owner: Address,
@@ -1284,6 +1317,10 @@ impl FleetManagementContract {
             .persistent()
             .get(&DataKey::Fleet(fleet_id))
             .unwrap_or_else(|| panic_with_error!(&env, FleetError::FleetNotFound));
+
+        if !profile.active {
+            panic_with_error!(&env, FleetError::FleetInactive);
+        }
 
         require_signer_threshold(&env, &profile, &owner, &co_signers);
 
@@ -1309,6 +1346,15 @@ impl FleetManagementContract {
             &invite_key,
             ttl::LEDGER_TTL_THRESHOLD,
             ttl::LEDGER_TTL_EXTEND_TO,
+        );
+
+        env.events().publish(
+            (events::invite_cancelled(&env),),
+            InviteCancelledEvent {
+                fleet_id,
+                owner,
+                driver,
+            },
         );
     }
 
@@ -1402,7 +1448,7 @@ impl FleetManagementContract {
 
         // Record the driver's slot index so removal is O(1) (Issue #125).
         let index_key = DataKey::DriverRosterIndex(fleet_id, driver.clone());
-        env.storage().persistent().set(&index_key, &roster_slot);
+        env.storage().persistent().set(&index_key, &roster_index);
         env.storage().persistent().extend_ttl(
             &index_key,
             ttl::LEDGER_TTL_THRESHOLD,
@@ -1472,8 +1518,20 @@ impl FleetManagementContract {
             .get(&invite_key)
             .unwrap_or_else(|| panic_with_error!(&env, FleetError::InviteNotFound));
 
+        match status {
+            DriverFleetStatus::Active => {}
+            DriverFleetStatus::Pending => {
+                if invite_window_elapsed(&env, fleet_id, &driver) {
+                    panic_with_error!(&env, FleetError::InviteNotFound);
+                }
+            }
+            DriverFleetStatus::Removed | DriverFleetStatus::Expired => {
+                panic_with_error!(&env, FleetError::InviteNotFound);
+            }
+        }
+
         let mut profile_changed = false;
-        if is_driver && profile.signers.contains(&driver) {
+        if driver != profile.owner && profile.signers.contains(&driver) {
             let remaining_signer_count = profile.signers.len() - 1;
             if remaining_signer_count < profile.signature_threshold {
                 panic_with_error!(&env, FleetError::InvalidConfiguration);
@@ -1546,6 +1604,13 @@ impl FleetManagementContract {
                     env.storage()
                         .persistent()
                         .set(&removed_slot_key, &last_driver);
+                    let moved_index_key = DataKey::DriverRosterIndex(fleet_id, last_driver.clone());
+                    env.storage().persistent().set(&moved_index_key, &index);
+                    env.storage().persistent().extend_ttl(
+                        &moved_index_key,
+                        ttl::LEDGER_TTL_THRESHOLD,
+                        ttl::LEDGER_TTL_EXTEND_TO,
+                    );
                     // Renew the moved driver's membership together with its
                     // new slot; renewing only the slot would leave the two
                     // records on diverging TTLs.
@@ -1782,6 +1847,10 @@ impl FleetManagementContract {
             panic_with_error!(&env, TrustchainError::Unauthorized);
         }
 
+        if !profile.active {
+            panic_with_error!(&env, FleetError::FleetInactive);
+        }
+
         require_signer_threshold(&env, &profile, &owner, &co_signers);
 
         // Issue #463: reject an oversized signer vector before it can be
@@ -1794,6 +1863,9 @@ impl FleetManagementContract {
         let mut unique_signers = soroban_sdk::Vec::new(&env);
         for i in 0..signers.len() {
             if let Some(signer) = signers.get(i) {
+                if signer == env.current_contract_address() || signer == profile.treasury {
+                    panic_with_error!(&env, FleetError::InvalidConfiguration);
+                }
                 if unique_signers.contains(&signer) {
                     panic_with_error!(&env, FleetError::InvalidConfiguration);
                 }
