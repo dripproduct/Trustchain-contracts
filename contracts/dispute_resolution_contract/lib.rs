@@ -1789,6 +1789,18 @@ impl DisputeResolutionContract {
             ttl::LEDGER_TTL_THRESHOLD,
             ttl::LEDGER_TTL_EXTEND_TO,
         );
+        // Issue #227: a queued administrator resolution approval for this case
+        // is now obsolete — the case is settled. Clear it so an operator does
+        // not see a stale actionable-looking approval after the forced path
+        // has already written a terminal verdict.
+        let pending_resolution_key = DataKey::PendingResolution(delivery_id);
+        if env
+            .storage()
+            .persistent()
+            .has(&pending_resolution_key)
+        {
+            env.storage().persistent().remove(&pending_resolution_key);
+        }
         // #380: extend instance TTL so contract configuration remains alive
         // under active usage (force_resolve_dispute is a high-traffic entry point).
         env.storage()
