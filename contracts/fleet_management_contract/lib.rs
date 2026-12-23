@@ -947,11 +947,13 @@ impl FleetManagementContract {
         );
     }
 
-    /// Cancel an outstanding owner-initiated pending treasury change (Issue #275).
+    /// Cancel an outstanding owner-initiated pending treasury change (Issues #275, #222).
     ///
-    /// Only an authorized signer (satisfying the fleet's signature threshold)
-    /// may cancel.  Removes the pending entry so a fresh proposal can be made
-    /// immediately.
+    /// Any authorized signer (satisfying the fleet's signature threshold)
+    /// may veto the pending proposal before its timelock elapses, so a
+    /// mistaken-but-previously-authorized address cannot be confirmed by a
+    /// third party once the delay passes. Removes the pending entry so a
+    /// corrected proposal can be made immediately.
     #[allow(deprecated)]
     pub fn cancel_pending_treasury_change(
         env: Env,
