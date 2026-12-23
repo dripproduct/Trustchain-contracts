@@ -141,6 +141,12 @@ pub struct DisputeCase {
     pub evidence_hashes: Vec<EvidenceEntry>,
     pub resolved_at: Option<u64>,
     pub resolved_by: Option<Address>,
+    /// Deadline (ledger timestamp) after which `force_resolve_dispute` may be
+    /// called. Snapshotted from `get_dispute_resolution_limit` at the moment
+    /// `raise_dispute` is called so that a later `set_dispute_resolution_limit`
+    /// cannot advance or postpone the fallback settlement for an already-open
+    /// case (Issue #226).
+    pub resolution_deadline: u64,
 }
 
 /// Issue #115: a pending admin roster approval is only valid for this many
@@ -1273,14 +1279,18 @@ impl DisputeResolutionContract {
             panic_with_error!(&env, TrustchainError::DuplicateDelivery);
         }
 
+        let raised_at = env.ledger().timestamp();
+        let resolution_deadline = raised_at
+            .saturating_add(Self::get_dispute_resolution_limit(env.clone()));
         let dispute = DisputeCase {
             delivery_id,
             status: DisputeStatus::Open,
-            raised_at: env.ledger().timestamp(),
+            raised_at,
             raised_by: caller.clone(),
             evidence_hashes: Vec::new(&env),
             resolved_at: None,
             resolved_by: None,
+            resolution_deadline,
         };
 
         env.storage().persistent().set(&dispute_key, &dispute);
@@ -1759,10 +1769,13 @@ impl DisputeResolutionContract {
             panic_with_error!(&env, TrustchainError::Unauthorized);
         }
 
-        // Check 3: Verify the resolution window has elapsed
-        let resolution_limit = Self::get_dispute_resolution_limit(env.clone());
+        // Check 3: Verify the resolution window has elapsed.
+        // Use the per-case `resolution_deadline` snapshotted at raise time so
+        // a subsequent `set_dispute_resolution_limit` cannot retroactively
+        // advance or postpone the fallback settlement for an already-open case
+        // (Issue #226).
         let current_time = env.ledger().timestamp();
-        if current_time <= dispute.raised_at.saturating_add(resolution_limit) {
+        if current_time <= dispute.resolution_deadline {
             panic_with_error!(&env, TrustchainError::InvalidState);
         }
 
